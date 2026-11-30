@@ -210,16 +210,27 @@ export default function LocalRecordingSearch({
     onActiveChange(Boolean(value.trim()));
   };
 
-  const openRecording = async (recordingId: string) => {
+  const openRecording = async (recordingId: string, timestampMs?: number) => {
     setOpeningId(recordingId);
     setError(null);
     try {
-      await showLocalViewer(recordingId);
+      await showLocalViewer(recordingId, timestampMs);
     } catch (reason) {
       setError(String(reason));
     } finally {
       setOpeningId(null);
     }
+  };
+
+  const openMatch = (result: LocalSearchResultDto) => {
+    const timestampMs =
+      (result.matchType === "transcript" || result.matchType === "key_moment") &&
+      typeof result.timestampMs === "number" &&
+      Number.isSafeInteger(result.timestampMs) &&
+      result.timestampMs >= 0
+        ? result.timestampMs
+        : undefined;
+    return openRecording(result.recordingId, timestampMs);
   };
 
   return (
@@ -300,7 +311,7 @@ export default function LocalRecordingSearch({
                       key={`${result.matchType}-${result.timestampMs ?? "metadata"}-${index}`}
                       type="button"
                       disabled={openingId === group.recordingId}
-                      onClick={() => void openRecording(group.recordingId)}
+                      onClick={() => void openMatch(result)}
                       aria-label={t("openMatch", {
                         recording: group.recordingTitle,
                         match: t(MATCH_LABELS[result.matchType]),

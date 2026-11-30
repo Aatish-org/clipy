@@ -1864,8 +1864,19 @@ export function readLocalRecording(id: string): Promise<LocalRecordingDto> {
   return invoke<LocalRecordingDto>("read_local_recording", { id });
 }
 
-export function showLocalViewer(id: string): Promise<void> {
-  return invoke<void>("show_local_viewer", { id });
+export interface LocalViewerSeekDto {
+  recordingId: string;
+  timestampMs: number;
+}
+
+export function showLocalViewer(id: string, timestampMs?: number): Promise<void> {
+  return invoke<void>("show_local_viewer", { id, timestampMs: timestampMs ?? null });
+}
+
+export function onLocalViewerSeek(
+  handler: (seek: LocalViewerSeekDto) => void,
+): Promise<UnlistenFn> {
+  return listenIfAvailable<LocalViewerSeekDto>("local-viewer-seek", ({ payload }) => handler(payload));
 }
 
 export function revealLocalRecordingFile(path: string): Promise<void> {
