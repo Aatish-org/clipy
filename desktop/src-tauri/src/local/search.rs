@@ -11,6 +11,7 @@ use std::{
 use tauri::{AppHandle, Manager};
 
 const MAX_RESULTS: usize = 100;
+const MAX_QUERY_CHARS: usize = 512;
 const SNIPPET_CONTEXT_CHARS: usize = 60;
 const MAX_SNIPPET_CHARS: usize = 180;
 static PUNCTUATION: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -49,10 +50,12 @@ pub async fn search_local_recordings(
     app: AppHandle,
     query: String,
 ) -> Result<Vec<SearchResult>, String> {
-    let query = query.trim().to_owned();
+    let query = query.trim();
     if query.is_empty() {
         return Ok(Vec::new());
     }
+    validate_query(query).map_err(|error| error.to_string())?;
+    let query = query.to_owned();
 
     let root = super::root(&app).map_err(|error| error.to_string())?;
     let index = app.state::<SearchState>().index.clone();
@@ -71,6 +74,9 @@ struct IndexedRecording {
     display_title: String,
     title: String,
     description: String,
+    normalized_title: String,
+    normalized_description: String,
+    normalized_metadata: String,
     documents: Vec<SearchDocument>,
     signature: RecordingSignature,
 }
@@ -78,6 +84,7 @@ struct IndexedRecording {
 struct SearchDocument {
     match_type: MatchType,
     text: String,
+    normalized_text: String,
     timestamp_ms: Option<u64>,
 }
 
@@ -97,6 +104,7 @@ struct FileSignature {
 impl SearchIndex {
     fn search(&mut self, root: &Path, query: &str) -> Result<Vec<SearchResult>> {
         let query = query.trim();
+        validate_query(query)?;
         let normalized_query = normalize(query);
         let terms: Vec<String> = normalized_query
             .split_whitespace()
@@ -111,20 +119,18 @@ impl SearchIndex {
         let mut seen = HashSet::new();
 
         for (recording_id, recording) in &self.recordings {
-            let normalized_title = normalize(&recording.title);
-            let normalized_description = normalize(&recording.description);
-            let normalized_metadata =
-                normalize(&format!("{} {}", recording.title, recording.description));
-            let matches_title = terms.iter().all(|term| normalized_title.contains(term));
+            let matches_title = terms
+                .iter()
+                .all(|term| recording.normalized_title.contains(term));
             let matches_description = terms
                 .iter()
-                .all(|term| normalized_description.contains(term));
+                .all(|term| recording.normalized_description.contains(term));
 
             if !matches_title
                 && !matches_description
                 && terms
                     .iter()
-                    .all(|term| normalized_metadata.contains(term))
+                    .all(|term| recording.normalized_metadata.contains(term))
             {
                 let matched_text = [recording.title.as_str(), recording.description.as_str()]
                     .into_iter()
@@ -133,17 +139,13 @@ impl SearchIndex {
                     .join(" — ");
                 let score = relevance_score(
                     &MatchType::Metadata,
-                    &normalized_metadata,
+                    &recording.normalized_metadata,
                     &normalized_query,
                 );
-                let dedup_key = (
-                    recording_id,
-                    MatchType::Metadata,
-                    None,
-                    normalized_metadata.clone(),
-                );
-                if seen.insert(dedup_key) {
-                    results.push(SearchResult {
+                push_result(
+                    &mut results,
+                    &mut seen,
+                    SearchResult {
                         recording_id: recording_id.clone(),
                         recording_title: recording.display_title.clone(),
                         match_type: MatchType::Metadata,
@@ -151,51 +153,42 @@ impl SearchIndex {
                         matched_text,
                         timestamp_ms: None,
                         relevance_score: score,
-                    });
-                }
+                    },
+                    &recording.normalized_metadata,
+                );
             }
 
             for document in &recording.documents {
-                let normalized_text = normalize(&document.text);
-                if !terms.iter().all(|term| normalized_text.contains(term)) {
+                if !terms
+                    .iter()
+                    .all(|term| document.normalized_text.contains(term))
+                {
                     continue;
                 }
 
                 let score = relevance_score(
                     &document.match_type,
-                    &normalized_text,
+                    &document.normalized_text,
                     &normalized_query,
                 );
-                let dedup_key = (
-                    recording_id,
-                    document.match_type.clone(),
-                    document.timestamp_ms,
-                    normalized_text,
+                push_result(
+                    &mut results,
+                    &mut seen,
+                    SearchResult {
+                        recording_id: recording_id.clone(),
+                        recording_title: recording.display_title.clone(),
+                        match_type: document.match_type.clone(),
+                        matched_text: document.text.clone(),
+                        snippet: make_snippet(&document.text, &terms),
+                        timestamp_ms: document.timestamp_ms,
+                        relevance_score: score,
+                    },
+                    &document.normalized_text,
                 );
-                if !seen.insert(dedup_key) {
-                    continue;
-                }
-
-                results.push(SearchResult {
-                    recording_id: recording_id.clone(),
-                    recording_title: recording.display_title.clone(),
-                    match_type: document.match_type.clone(),
-                    matched_text: document.text.clone(),
-                    snippet: make_snippet(&document.text, &terms),
-                    timestamp_ms: document.timestamp_ms,
-                    relevance_score: score,
-                });
             }
         }
 
-        results.sort_by(|left, right| {
-            right
-                .relevance_score
-                .cmp(&left.relevance_score)
-                .then_with(|| left.recording_id.cmp(&right.recording_id))
-                .then_with(|| left.timestamp_ms.cmp(&right.timestamp_ms))
-                .then_with(|| left.matched_text.cmp(&right.matched_text))
-        });
+        sort_results(&mut results);
         results.truncate(MAX_RESULTS);
         Ok(results)
     }
@@ -252,6 +245,57 @@ impl SearchIndex {
     }
 }
 
+type DedupKey = (String, MatchType, Option<u64>, String);
+
+fn validate_query(query: &str) -> Result<()> {
+    if query.chars().count() > MAX_QUERY_CHARS {
+        anyhow::bail!("Search query is too long (maximum {MAX_QUERY_CHARS} characters)");
+    }
+    Ok(())
+}
+
+fn result_dedup_key(result: &SearchResult, normalized_text: &str) -> DedupKey {
+    (
+        result.recording_id.clone(),
+        result.match_type.clone(),
+        result.timestamp_ms,
+        normalized_text.to_owned(),
+    )
+}
+
+fn sort_results(results: &mut [SearchResult]) {
+    results.sort_by(|left, right| {
+        right
+            .relevance_score
+            .cmp(&left.relevance_score)
+            .then_with(|| left.recording_id.cmp(&right.recording_id))
+            .then_with(|| left.timestamp_ms.cmp(&right.timestamp_ms))
+            .then_with(|| left.matched_text.cmp(&right.matched_text))
+    });
+}
+
+fn push_result(
+    results: &mut Vec<SearchResult>,
+    seen: &mut HashSet<DedupKey>,
+    result: SearchResult,
+    normalized_text: &str,
+) {
+    if !seen.insert(result_dedup_key(&result, normalized_text)) {
+        return;
+    }
+    results.push(result);
+
+    // Keep both matching results and deduplication keys bounded for common terms.
+    if results.len() > MAX_RESULTS * 2 {
+        sort_results(results);
+        results.truncate(MAX_RESULTS);
+        seen.clear();
+        seen.extend(results.iter().map(|result| {
+            result_dedup_key(result, &normalize(&result.matched_text))
+        }));
+    }
+}
+
 impl RecordingSignature {
     fn read(directory: &Path) -> Self {
         Self {
@@ -303,12 +347,16 @@ fn read_recording(directory: &Path) -> IndexedRecording {
         .unwrap_or_default()
         .trim()
         .to_owned();
+    let normalized_title = normalize(&title);
+    let normalized_description = normalize(&description);
+    let normalized_metadata = normalize(&format!("{title} {description}"));
 
     let mut documents = Vec::new();
     if !title.is_empty() {
         documents.push(SearchDocument {
             match_type: MatchType::Title,
             text: title.clone(),
+            normalized_text: normalized_title.clone(),
             timestamp_ms: None,
         });
     }
@@ -316,6 +364,7 @@ fn read_recording(directory: &Path) -> IndexedRecording {
         documents.push(SearchDocument {
             match_type: MatchType::Description,
             text: description.clone(),
+            normalized_text: normalized_description.clone(),
             timestamp_ms: None,
         });
     }
@@ -331,6 +380,7 @@ fn read_recording(directory: &Path) -> IndexedRecording {
                     documents.push(SearchDocument {
                         match_type: MatchType::Transcript,
                         text: text.to_owned(),
+                        normalized_text: normalize(text),
                         timestamp_ms: Some(timestamp_ms),
                     });
                 }
@@ -349,6 +399,7 @@ fn read_recording(directory: &Path) -> IndexedRecording {
                     documents.push(SearchDocument {
                         match_type: MatchType::KeyMoment,
                         text: text.to_owned(),
+                        normalized_text: normalize(text),
                         timestamp_ms: Some(timestamp_ms),
                     });
                 }
@@ -364,6 +415,9 @@ fn read_recording(directory: &Path) -> IndexedRecording {
         },
         title,
         description,
+        normalized_title,
+        normalized_description,
+        normalized_metadata,
         documents,
         signature: RecordingSignature::default(),
     }
@@ -519,6 +573,24 @@ mod tests {
             .search(&not_a_directory, " \t ")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn rejects_queries_that_exceed_the_character_limit() {
+        let not_a_directory = PathBuf::from("not-a-recording-library");
+        let query = "界".repeat(MAX_QUERY_CHARS + 1);
+        let error = SearchIndex::default()
+            .search(&not_a_directory, &query)
+            .unwrap_err();
+        assert!(error.to_string().contains("maximum 512 characters"));
+    }
+
+    #[test]
+    fn rejects_recording_ids_that_could_escape_the_recordings_root() {
+        let root = tempdir().unwrap();
+        for id in ["../outside", r"..\outside", "/outside", ""] {
+            assert!(super::super::directory_in_root(root.path(), id).is_err());
+        }
     }
 
     #[test]
@@ -824,7 +896,11 @@ mod tests {
     fn caps_results_at_the_configured_limit() {
         let root = tempdir().unwrap();
         let directory = recording(root.path(), RECORDING_ID);
-        let segments: Vec<Value> = (0..MAX_RESULTS + 5)
+        write_json(
+            &directory.join("agent-details.json"),
+            &json!({"title": "Needle"}),
+        );
+        let segments: Vec<Value> = (0..MAX_RESULTS * 3)
             .map(|index| json!({"startMs": index as u64, "text": format!("needle {index}")}))
             .collect();
         write_json(
@@ -832,7 +908,23 @@ mod tests {
             &json!({"segments": segments}),
         );
 
-        assert_eq!(search(root.path(), "needle").len(), MAX_RESULTS);
+        let results = search(root.path(), "needle");
+        assert_eq!(results.len(), MAX_RESULTS);
+        assert_eq!(results[0].match_type, MatchType::Title);
+        assert_eq!(results[0].relevance_score, 700);
+    }
+
+    #[test]
+    fn retries_malformed_sidecars_after_the_file_changes() {
+        let root = tempdir().unwrap();
+        let directory = recording(root.path(), RECORDING_ID);
+        let details = directory.join("agent-details.json");
+        fs::write(&details, b"{partial").unwrap();
+        let mut index = SearchIndex::default();
+
+        assert!(index.search(root.path(), "recovered").unwrap().is_empty());
+        write_json(&details, &json!({"title": "Recovered recording"}));
+        assert_eq!(index.search(root.path(), "recovered").unwrap().len(), 1);
     }
 
     #[test]
@@ -863,5 +955,18 @@ mod tests {
 
         fs::remove_dir_all(&second).unwrap();
         assert!(index.search(root.path(), "arrival").unwrap().is_empty());
+    }
+
+    #[test]
+    fn removes_matches_when_a_search_sidecar_is_deleted() {
+        let root = tempdir().unwrap();
+        let directory = recording(root.path(), RECORDING_ID);
+        let details = directory.join("agent-details.json");
+        write_json(&details, &json!({"title": "Temporary title"}));
+        let mut index = SearchIndex::default();
+
+        assert_eq!(index.search(root.path(), "temporary").unwrap().len(), 1);
+        fs::remove_file(details).unwrap();
+        assert!(index.search(root.path(), "temporary").unwrap().is_empty());
     }
 }
