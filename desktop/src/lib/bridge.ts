@@ -643,6 +643,27 @@ export function listLocalRecordings(): Promise<LocalRecordingProgressDto[]> {
   return invoke<LocalRecordingProgressDto[]>("list_local_recordings");
 }
 
+export type LocalSearchMatchType =
+  | "title"
+  | "description"
+  | "metadata"
+  | "key_moment"
+  | "transcript";
+
+export interface LocalSearchResultDto {
+  recordingId: string;
+  recordingTitle: string;
+  matchType: LocalSearchMatchType;
+  matchedText: string;
+  snippet: string;
+  timestampMs: number | null;
+  relevanceScore: number;
+}
+
+export function searchLocalRecordings(query: string): Promise<LocalSearchResultDto[]> {
+  return invoke<LocalSearchResultDto[]>("search_local_recordings", { query });
+}
+
 export function onWebcamStart(handler: (deviceId: string | null) => void): Promise<UnlistenFn> {
   return listenIfAvailable<string | null>("webcam-start", (event) => handler(event.payload ?? null));
 }
